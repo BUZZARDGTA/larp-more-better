@@ -36,14 +36,15 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// Whether the card has room for an optional speculative reserve: requires
-/// valid non-zero budget telemetry and usage strictly below target.
+/// Whether the card has room for an optional speculative reserve: requires a
+/// non-tight budget (`>= 10 GiB`), valid non-zero budget telemetry, and usage
+/// strictly below target.
 pub(crate) fn room() -> bool {
     room_for(crate::cardmem::figures_readonly(false))
 }
 
 fn room_for(figures: Option<crate::cardmem::Figures>) -> bool {
-    figures.is_some_and(|f| f.budget != 0 && f.used < f.target())
+    figures.is_some_and(|f| f.budget != 0 && !f.tight_budget() && f.used < f.target())
 }
 
 /// Heaps made ahead: `[0]` texture pools, `[1]` ownedslab buffer pools.
@@ -116,9 +117,14 @@ mod tests {
     }
 
     #[test]
-    fn room_requires_valid_budget_telemetry_strictly_below_target() {
+    fn room_requires_valid_non_tight_budget_telemetry_strictly_below_target() {
         assert!(!room_for(None));
         let mut f = crate::cardmem::Figures { budget: 0, system: 0, used: 0, non_local: [0, 0] };
+        assert!(!room_for(Some(f)));
+        // Tight-budget (< 10 GiB) cards must not pre-allocate speculative empty heaps.
+        f.budget = 8 << 30;
+        f.system = 8 << 30;
+        f.used = 2 << 30;
         assert!(!room_for(Some(f)));
         f.budget = 12 << 30;
         f.system = 12 << 30;

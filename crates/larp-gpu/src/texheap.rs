@@ -1040,18 +1040,43 @@ pub(crate) fn texture(
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
+fn may_reserve_pool(
+    room: bool,
+    block: u64,
+    pool_size: u64,
+    empty: u64,
+    ceiling: u64,
+    may_grow: impl Fn(u64) -> bool,
+) -> bool {
+    room
+        && pool_size != 0
+        && (ceiling == 0 || empty.saturating_add(pool_size) <= ceiling)
+        && may_grow(block.max(pool_size))
+}
+
 /// Pre-allocates the next heap for active non-target texture pools on the
-/// `crate::ahead` background worker while valid VRAM telemetry is under target.
+/// `crate::ahead` background worker while valid non-tight VRAM telemetry is
+/// under target and within the active empty-heap ceiling (`EMPTY_CEILING`).
 pub(crate) fn reserve() {
     let Some(allocator) = ALLOCATOR.get() else { return };
-    if !crate::ahead::room() {
+    let block = block();
+    if !crate::ahead::room() || !crate::cardmem::may_grow(block) {
         return;
     }
     for kind in [0i32, 2, 3] {
         for tier in 0..4i32 {
             // SAFETY: allocator is live for the process and pool methods are internally locked.
             let size = unsafe { larp_d3d12ma_short(allocator.0, kind, tier) };
-            if size == 0 || !crate::ahead::room() || !crate::cardmem::may_grow(size) {
+            let empty = empty_bytes();
+            let ceiling = EMPTY_CEILING.load(Ordering::Relaxed);
+            if !may_reserve_pool(
+                crate::ahead::room(),
+                block,
+                size,
+                empty,
+                ceiling,
+                crate::cardmem::may_grow,
+            ) {
                 continue;
             }
             // SAFETY: as above; `S_FALSE` means write-lock recheck saw the pool was no longer short.
@@ -1864,5 +1889,23 @@ mod relocate_tests {
         assert!(should_trim_for_pressure(1_500, &last, false));
         assert!(!should_trim_for_pressure(1_999, &last, false));
         assert!(should_trim_for_pressure(2_000, &last, false));
+    }
+
+    #[test]
+    fn reserve_respects_block_headroom_and_empty_ceiling() {
+        let block = 64 << 20;
+        let small_pool = 16 << 20;
+        let ceiling = 128 << 20;
+        // 32 MiB headroom fits small_pool (16 MiB) but not block (64 MiB): refuse.
+        assert!(!may_reserve_pool(true, block, small_pool, 0, ceiling, |b| b <= (32 << 20)));
+        // 64 MiB headroom within empty ceiling: allow.
+        assert!(may_reserve_pool(true, block, small_pool, 64 << 20, ceiling, |b| b <= (64 << 20)));
+        // Would exceed empty ceiling (would be immediately trimmed by keep_empty): refuse.
+        assert!(!may_reserve_pool(true, block, small_pool, 120 << 20, ceiling, |b| b <= (64 << 20)));
+        // Before first keep_empty (ceiling == 0), allow when block fits.
+        assert!(may_reserve_pool(true, block, small_pool, 0, 0, |b| b <= (64 << 20)));
+        // Zero shortage or !room refuses.
+        assert!(!may_reserve_pool(true, block, 0, 0, ceiling, |_| true));
+        assert!(!may_reserve_pool(false, block, small_pool, 0, ceiling, |_| true));
     }
 }
