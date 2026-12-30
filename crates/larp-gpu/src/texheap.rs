@@ -153,6 +153,8 @@ unsafe extern "C" {
     fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, idle_ms: u64) -> u64;
+    fn larp_d3d12ma_short(heaps: *mut c_void, kind: i32, tier: i32) -> u64;
+    fn larp_d3d12ma_reserve(heaps: *mut c_void, kind: i32, tier: i32) -> HRESULT;
     fn larp_d3d12ma_best_fit() -> i32;
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -491,6 +493,74 @@ mod tests {
         // SAFETY: all test resources have been released and the allocator is live.
         unsafe { larp_d3d12ma_keep_empty(heaps, 0, u64::MAX) };
         assert_eq!(block_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn larp_reserve_adds_empty_block_when_short_and_skips_when_not_short() -> windows::core::Result<()> {
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        // SAFETY: live device and adapter, with a valid output pointer.
+        unsafe { larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 0, &mut heaps) }.ok()?;
+        // 1024x1024 RGBA8 = 4 MiB; three textures take 12 MiB of a 16 MiB block (< 8 MiB free -> short).
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            let (mut tex, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+            // SAFETY: live allocator and device.
+            unsafe {
+                larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    0,
+                    &TEST_LEDGER,
+                    &mut tex,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+            }
+            .ok()?;
+            assert!(!tex.is_null());
+            kept.push(unsafe { ID3D12Resource::from_raw(tex) });
+        }
+        // Pool (kind 0, full tier 3) is active and >50% full -> `short` reports block size.
+        // SAFETY: allocator is live.
+        let short_size = unsafe { larp_d3d12ma_short(heaps, 0, 3) };
+        assert_eq!(short_size, TINY_CARD_BLOCK);
+
+        // First reserve publishes one empty block (`S_OK`).
+        let hr1 = unsafe { larp_d3d12ma_reserve(heaps, 0, 3) };
+        assert_eq!(hr1, windows::Win32::Foundation::S_OK);
+        let (mut count, mut bytes, mut spare) = (0, 0, 0);
+        unsafe { larp_d3d12ma_blocks(heaps, &mut count, &mut bytes, &mut spare) };
+        assert_eq!(count, 2);
+        assert_eq!(spare, 1);
+
+        // Pool now has an empty block: `short` returns 0 and second reserve skips (`S_FALSE`).
+        assert_eq!(unsafe { larp_d3d12ma_short(heaps, 0, 3) }, 0);
+        let hr2 = unsafe { larp_d3d12ma_reserve(heaps, 0, 3) };
+        assert_eq!(hr2, windows::Win32::Foundation::S_FALSE);
+        unsafe { larp_d3d12ma_blocks(heaps, &mut count, &mut bytes, &mut spare) };
+        assert_eq!(count, 2);
+        assert_eq!(spare, 1);
+
+        drop(kept);
+        unsafe { larp_d3d12ma_keep_empty(heaps, 0, u64::MAX) };
+        unsafe { larp_d3d12ma_blocks(heaps, &mut count, &mut bytes, &mut spare) };
+        assert_eq!(count, 0);
         Ok(())
     }
 
@@ -965,8 +1035,33 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    crate::ahead::nudge();
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// Pre-allocates the next heap for active non-target texture pools on the
+/// `crate::ahead` background worker while valid VRAM telemetry is under target.
+pub(crate) fn reserve() {
+    let Some(allocator) = ALLOCATOR.get() else { return };
+    if !crate::ahead::room() {
+        return;
+    }
+    for kind in [0i32, 2, 3] {
+        for tier in 0..4i32 {
+            // SAFETY: allocator is live for the process and pool methods are internally locked.
+            let size = unsafe { larp_d3d12ma_short(allocator.0, kind, tier) };
+            if size == 0 || !crate::ahead::room() || !crate::cardmem::may_grow(size) {
+                continue;
+            }
+            // SAFETY: as above; `S_FALSE` means write-lock recheck saw the pool was no longer short.
+            if unsafe { larp_d3d12ma_reserve(allocator.0, kind, tier) }
+                == windows::Win32::Foundation::S_OK
+            {
+                crate::ahead::made(0);
+            }
+        }
+    }
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
