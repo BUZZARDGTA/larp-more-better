@@ -8,7 +8,8 @@
 //! 3. Field read from a missing object inside `0x3de2550..0x3de9bab` -> answers `0`.
 //! 4. Field write to a missing object inside `0x3de2550..0x3de9bab` -> skipped.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::fmt;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, EXCEPTION_RECORD, ReadProcessMemory, WriteProcessMemory,
@@ -81,6 +82,62 @@ fn turned_off() -> bool {
 /// Where the title is mapped; 0 disables recovery.
 static TITLE: AtomicUsize = AtomicUsize::new(0);
 
+/// Lock-free VEH counters: `[calls, lists, field_reads, field_writes, untested_calls]`.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const C_CALL: usize = 0;
+const C_LIST: usize = 1;
+const C_FIELD_READ: usize = 2;
+const C_FIELD_WRITE: usize = 3;
+const C_UNTESTED: usize = 4;
+
+/// Last recovered site metadata, written lock-free from the VEH for normal-thread notices.
+static LAST_SCRIPT: AtomicU32 = AtomicU32::new(0);
+static LAST_AT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn record_site(kind: usize, script: u32, at: usize) {
+    LAST_SCRIPT.store(script, Relaxed);
+    LAST_AT.store(at, Relaxed);
+    COUNTS[kind].fetch_add(1, Relaxed);
+}
+
+/// Snapshot of recovery counts for crash reports or normal-thread logging.
+pub(crate) struct Counts([u64; 5]);
+
+fn snapshot() -> Counts {
+    Counts(std::array::from_fn(|i| COUNTS[i].load(Relaxed)))
+}
+
+impl fmt::Display for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [calls, lists, reads, writes, untested] = self.0;
+        let script = LAST_SCRIPT.load(Relaxed);
+        let at = LAST_AT.load(Relaxed);
+        write!(
+            f,
+            "script null guard (LARP_SCRIPT_NULL): calls={calls} lists={lists} field_reads={reads} field_writes={writes} untested_left={untested} (last script={script:#010x} at={at:#x})"
+        )
+    }
+}
+
+/// Returns a formatted notice for a normal thread to log whenever any counter
+/// advances (first 8 of each kind, then every doubling). Never called from VEH.
+pub fn script_null_notice() -> Option<String> {
+    static SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    let counts = snapshot();
+    let changed = |(said, &n): (&AtomicU64, &u64)| {
+        let prev = said.load(Relaxed);
+        n > prev && (prev < 8 || n >= 2 * prev)
+    };
+    if !SAID.iter().zip(&counts.0).any(changed) {
+        return None;
+    }
+    for (said, &n) in SAID.iter().zip(&counts.0) {
+        said.store(n, Relaxed);
+    }
+    Some(counts.to_string())
+}
+
 /// Enables null-object script recovery for the title mapped at `base`.
 pub fn enable_script_null_guard(blake3_hex: &str, base: usize) -> bool {
     let on = blake3_hex == BUILD
@@ -126,11 +183,9 @@ fn recover_at(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
         return false;
     }
     let Some(call) = call_of(ctx) else { return false };
-    let (kind, method, at, script) = (ctx.Rbx as u32, ctx.Rbp as u32, call.at, call.script);
+    let (at, script) = (call.at, call.script);
     if !call.tested {
-        tracing::warn!(
-            "script {script:#010x}: method {method} of type {kind:#x} called at {at:#x} on an object that is gone, answer not tested: left to crash"
-        );
+        record_site(C_UNTESTED, script, at);
         return false;
     }
     let top = call.args + 8;
@@ -144,14 +199,7 @@ fn recover_at(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
     ctx.Rbp = call.vm as u64;
     ctx.Rdi = ctx.R14 * 8;
     ctx.Rip = (base + GO_ON.0) as u64;
-    static SEEN: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() < 200 && !seen.contains(&(script, at)) {
-        seen.push((script, at));
-        tracing::warn!(
-            "script {script:#010x}: method {method} of type {kind:#x} called at {at:#x} on an object that is gone, answered 0 (LARP_SCRIPT_NULL)"
-        );
-    }
+    record_site(C_CALL, script, at);
     true
 }
 
@@ -173,15 +221,7 @@ fn recover_list(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bo
     let script = program.and_then(|p| read(p.checked_add(0x10)?)).map_or(0, u32::from_le_bytes);
     let at = program.and_then(|p| (ctx.Rsi as usize).checked_sub(word(p, 0xe8)?)).unwrap_or(0);
     ctx.Rip = (base + AFTER_LIST.0) as u64;
-    static SEEN: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() < 200 && !seen.contains(&(script, at)) {
-        seen.push((script, at));
-        tracing::warn!(
-            "script {script:#010x}: entry {} read at {at:#x} of a list that is not there, answered 0 (LARP_SCRIPT_NULL)",
-            ctx.Rdx as u32
-        );
-    }
+    record_site(C_LIST, script, at);
     true
 }
 
@@ -241,20 +281,15 @@ fn recover_write(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> b
         return false;
     }
     ctx.Rip += length;
-    said(ctx, "written", index as usize + field, "left out");
+    record_field_site(ctx, C_FIELD_WRITE);
     true
 }
 
-fn said(ctx: &CONTEXT, what: &str, field: usize, so: &str) {
+fn record_field_site(ctx: &CONTEXT, kind: usize) {
     let program = word(ctx.Rsp as usize, 0x50);
     let script = program.and_then(|p| read(p.checked_add(0x10)?)).map_or(0, u32::from_le_bytes);
     let at = program.and_then(|p| (ctx.Rsi as usize).checked_sub(word(p, 0xe8)?)).unwrap_or(0);
-    static SEEN: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() < 200 && !seen.contains(&(script, at)) {
-        seen.push((script, at));
-        tracing::warn!("script {script:#010x}: field {field:#x} {what} at {at:#x} of an object that is not there, {so} (LARP_SCRIPT_NULL)");
-    }
+    record_site(kind, script, at);
 }
 
 fn recover_field(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
@@ -271,7 +306,7 @@ fn recover_field(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> b
         return false;
     }
     ctx.Rip += length;
-    said(ctx, "read", ctx.Rdx as usize + field, "answered 0");
+    record_field_site(ctx, C_FIELD_READ);
     true
 }
 

@@ -54,7 +54,7 @@ pub use detour::{DetourError, MAX_DISPLACED, baked_entry, call_site, call_stub, 
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use script_null::enable_script_null_guard;
+pub use script_null::{enable_script_null_guard, script_null_notice};
 pub use fixup_miss::report_fixup_misses;
 pub use hooks::{know_watchdog_kills, watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
