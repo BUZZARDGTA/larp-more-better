@@ -386,9 +386,8 @@ impl<H: Clone> ReuseSlabs<H> {
         let short = |heaps: &[ReuseHeap<H>]| {
             !heaps.is_empty() && heaps.iter().all(|h| h.free_bytes < capacity / 2)
         };
-        if !short(&self.pools.lock().unwrap_or_else(|e| e.into_inner())[pool as usize])
-            || !allow(capacity)
-        {
+        let is_short = short(&self.pools.lock().unwrap_or_else(|e| e.into_inner())[pool as usize]);
+        if !is_short || !allow(capacity) {
             return false;
         }
         self.counts.reserved.fetch_add(capacity, Relaxed);
@@ -713,7 +712,8 @@ pub(crate) fn reserve() {
         return;
     }
     let capacity = reuse_capacity(crate::cardmem::tight_budget());
-    let allow = |cap| crate::ahead::room() && crate::cardmem::may_grow(cap);
+    let tex_block = crate::texheap::block_size();
+    let allow = |cap: u64| crate::ahead::room() && crate::cardmem::may_grow(cap.saturating_add(tex_block));
     for pool in [PoolKind::Owned, PoolKind::Uploaded] {
         if REUSE_SLABS.refill(pool, capacity, allow, make) {
             crate::ahead::made(1);

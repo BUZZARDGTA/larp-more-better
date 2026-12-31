@@ -1040,6 +1040,11 @@ pub(crate) fn texture(
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
+/// The active texture-heap block size.
+pub(crate) fn block_size() -> u64 {
+    block()
+}
+
 fn may_reserve_pool(
     room: bool,
     block: u64,
@@ -1051,7 +1056,7 @@ fn may_reserve_pool(
     room
         && pool_size != 0
         && (ceiling == 0 || empty.saturating_add(pool_size) <= ceiling)
-        && may_grow(block.max(pool_size))
+        && may_grow(block.saturating_add(pool_size))
 }
 
 /// Pre-allocates the next heap for active non-target texture pools on the
@@ -1896,14 +1901,16 @@ mod relocate_tests {
         let block = 64 << 20;
         let small_pool = 16 << 20;
         let ceiling = 128 << 20;
-        // 32 MiB headroom fits small_pool (16 MiB) but not block (64 MiB): refuse.
+        // 32 MiB or 64 MiB (= block) headroom leaves < block after adding pool_size: refuse.
         assert!(!may_reserve_pool(true, block, small_pool, 0, ceiling, |b| b <= (32 << 20)));
-        // 64 MiB headroom within empty ceiling: allow.
-        assert!(may_reserve_pool(true, block, small_pool, 64 << 20, ceiling, |b| b <= (64 << 20)));
+        assert!(!may_reserve_pool(true, block, small_pool, 64 << 20, ceiling, |b| b <= (64 << 20)));
+        // 80 MiB (= block + small_pool) headroom within empty ceiling: allow small_pool, reject block.
+        assert!(may_reserve_pool(true, block, small_pool, 64 << 20, ceiling, |b| b <= (80 << 20)));
+        assert!(!may_reserve_pool(true, block, block, 0, ceiling, |b| b <= (80 << 20)));
         // Would exceed empty ceiling (would be immediately trimmed by keep_empty): refuse.
-        assert!(!may_reserve_pool(true, block, small_pool, 120 << 20, ceiling, |b| b <= (64 << 20)));
-        // Before first keep_empty (ceiling == 0), allow when block fits.
-        assert!(may_reserve_pool(true, block, small_pool, 0, 0, |b| b <= (64 << 20)));
+        assert!(!may_reserve_pool(true, block, small_pool, 120 << 20, ceiling, |b| b <= (80 << 20)));
+        // Before first keep_empty (ceiling == 0), allow when block + pool_size fits.
+        assert!(may_reserve_pool(true, block, small_pool, 0, 0, |b| b <= (80 << 20)));
         // Zero shortage or !room refuses.
         assert!(!may_reserve_pool(true, block, 0, 0, ceiling, |_| true));
         assert!(!may_reserve_pool(false, block, small_pool, 0, ceiling, |_| true));
